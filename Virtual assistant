@@ -1,0 +1,307 @@
+real-estate-va/
+├─ README.md
+├─ docker-compose.yml
+├─ backend/PORT=4000
+OPENAI_API_KEY=sk-YOUR_KEY_HERE
+│  ├─ package.json
+│  ├─ .env.example
+│  ├─ Dockerfile
+│  ├─ server.js
+│  ├─ openaiService.js
+│  ├─ db.js
+│  ├─ routes/
+│  │  ├─ leads.js
+│  │  ├─ chat.js
+│  │  └─ listings.js
+└─ frontend/
+   ├─ package.json
+   ├─ Dockerfile
+   └─ src/
+      ├─ index.js
+      ├─ App.js
+      ├─ Chat.js
+      └─ LeadForm.js
+# Real-Estate VA (Prototype)
+
+Quick prototype of a Real-Estate Virtual Assistant (AI + minimal CRM).
+
+## Features
+- Simple lead capture (server stores leads in SQLite)
+- Chat endpoint (OpenAI API) to respond to leads & generate scripts
+- Listings search endpoint (placeholder for MLS / 3rd-party)
+- Frontend: lead form + chat UI
+
+## Quickstart (local)
+1. Copy files into a folder.
+2. Create `.env` in `backend/` from `.env.example`.
+3. From repo root run:
+   - `cd backend && npm install`
+   - `cd ../frontend && npm install`
+   - Start backend: `cd backend && npm run dev`
+   - Start frontend: `cd frontend && npm start`
+
+## Docker (optional)
+A `docker-compose.yml` is included.
+
+## Important
+- Get your OpenAI API key and set `OPENAI_API_KEY`.
+- Add Google Calendar, Twilio, and MLS credentials to `.env` when you integrate them.
+- Production: add auth, HTTPS, secure secrets, tests, monitoring.
+version: '3.8'
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "4000:4000"
+    environment:
+      - NODE_ENV=development
+    volumes:
+      - ./backend:/usr/src/app
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/usr/src/app
+{
+  "name": "re-va-backend",
+  "version": "1.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js"
+  },
+  "dependencies": {
+    "axios": "^1.4.0",
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "openai": "^4.10.0",
+    "sqlite3": "^5.1.6",
+    "better-sqlite3": "^8.4.0",
+    "body-parser": "^1.20.2"
+  },
+  "devDependencies": {
+    "nodemon": "^2.0.22"
+  }
+}
+PORT=4000
+OPENAI_API_KEY=sk-REPLACE_WITH_YOURS
+# Optional placeholders for later:
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+MLS_API_KEY=
+TWILIO_SID=
+TWILIO_TOKEN=
+FROM node:20
+WORKDIR /usr/src/app
+COPY package*.json ./
+RUN npm install
+COPY . .
+EXPOSE 4000
+CMD ["npm", "start"]
+const Database = require('better-sqlite3');
+const path = require('path');
+
+const db = new Database(path.join(__dirname, 'data.db'));
+
+// initialize tables
+db.prepare(`
+CREATE TABLE IF NOT EXISTS leads (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT,
+  email TEXT,
+  phone TEXT,
+  message TEXT,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+`).run();
+
+module.exports = db;
+const { OpenAI } = require("openai");
+const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+/**
+ * askOpenAI - minimal chat completion wrapper
+ * @param {string} prompt
+ */
+async function askOpenAI(prompt, opts = {}) {
+  // We use the chat completions style via `client.chat.completions.create` or `client.responses.create` depending on client version.
+  // This works with the new "Responses" API common across SDKs; adjust if your SDK differs.
+  const model = opts.model || "gpt-4o-mini"; // change if you want
+  // Using responses endpoint
+  const res = await client.responses.create({
+    model,
+    input: prompt,
+    max_output_tokens: opts.max_tokens || 600
+  });
+  // extract text
+  const out = Array.isArray(res.output) ? res.output.map(o => o.content?.map(c => c.text).join('') || '').join('') : (res.output_text || '');
+  return out;
+}
+
+module.exports = { askOpenAI };
+const express = require('express');
+const router = express.Router();
+const db = require('../db');
+
+// POST /api/leads
+router.post('/', (req, res) => {
+  const { name, email, phone, message } = req.body;
+  if (!email && !phone) return res.status(400).json({ error: "Provide email or phone" });
+  const stmt = db.prepare(`INSERT INTO leads (name,email,phone,message) VALUES (?,?,?,?)`);
+  const info = stmt.run(name || null, email || null, phone || null, message || null);
+  const lead = db.prepare(`SELECT * FROM leads WHERE id = ?`).get(info.lastInsertRowid);
+  res.json({ success: true, lead });
+});
+
+router.get('/', (req, res) => {
+  const rows = db.prepare(`SELECT * FROM leads ORDER BY created_at DESC LIMIT 200`).all();
+  res.json({ leads: rows });
+});
+
+module.exports = router;
+const express = require('express');
+const router = express.Router();
+const { askOpenAI } = require('../openaiService');
+
+// Simple chat endpoint
+router.post('/', async (req, res) => {
+  try {
+    const { message, context } = req.body;
+    if (!message) return res.status(400).json({ error: "message required" });
+
+    // Build prompt with context
+    const prompt = `
+You are an AI real-estate virtual assistant. You can qualify leads, schedule showings, summarize listings, and produce marketing copy.
+Context: ${context || "none"}
+User: ${message}
+Respond concisely and include next-step call-to-action (e.g., "Would you like to schedule a showing?").
+`;
+
+    const reply = await askOpenAI(prompt, { max_tokens: 400 });
+    return res.json({ reply });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ error: 'OpenAI error', details: err.message });
+  }
+});
+
+module.exports = router;
+const express = require('express');
+const router = express.Router();
+
+// GET /api/listings?q=...
+router.get('/', (req, res) => {
+  const q = req.query.q || '';
+  // MOCK results — replace with MLS API integration using an API key from your broker/MLS provider
+  const mock = [
+    {
+      id: "mock-1",
+      address: "123 Maple St, Anytown, USA",
+      price: 399000,
+      beds: 3,
+      baths: 2,
+      sqft: 1450,
+      url: ""
+    },
+    {
+      id: "mock-2",
+      address: "456 Oak Ave, Anytown, USA",
+      price: 529900,
+      beds: 4,
+      baths: 3,
+      sqft: 2100,
+      url: ""
+    }
+  ];
+  const results = mock.filter(l => l.address.toLowerCase().includes(q.toLowerCase()) || q === '');
+  res.json({ results });
+});
+
+module.exports = router;
+require('dotenv').config();
+const express = require('express');
+const bodyParser = require('body-parser');
+const cors = require('cors');
+
+const leadsRouter = require('./routes/leads');
+const chatRouter = require('./routes/chat');
+const listingsRouter = require('./routes/listings');
+
+const app = express();
+const port = process.env.PORT || 4000;
+
+app.use(cors());
+app.use(bodyParser.json());
+
+app.use('/api/leads', leadsRouter);
+app.use('/api/chat', chatRouter);
+app.use('/api/listings', listingsRouter);
+
+app.get('/', (req, res) => res.send('Real-Estate VA backend running'));
+
+app.listen(port, () => console.log(`Backend listening on ${port}`));
+{
+  "name": "re-va-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "axios": "^1.4.0"
+  },
+  "scripts": {
+    "start": "vite",
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "vite": "^5.0.0"
+  }
+}
+FROM node:20
+WORKDIR /usr/src/app
+COPY package*.json ./
+RUN npm install
+COPY . .
+EXPOSE 3000
+CMD ["npm","start"]
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App';
+
+createRoot(document.getElementById('root')).render(<App />);
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Real-Estate VA</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/index.js"></script>
+  </body>
+</html>
+import React, { useState } from 'react';
+import LeadForm from './LeadForm';
+import Chat from './Chat';
+import axios from 'axios';
+
+export default function App() {
+  const [lead, setLead] = useState(null);
+  const [listings, setListings] = useState([]);
+
+  async function handleLeadSubmit(data) {
+    try {
+      const res = await axios.post('http://localhost:4000/api/leads', data);
+      setLead(res.data.lead);
+      alert('Lead saved!');
+    } catch (e) {
+      console.error(e);
+      alert('Error saving lead');
+    }
+  }
+
+  async function searchListings(q) {
+    try {
+      const res = await axios.get('http://localhost:4000/api/listings', { params: { q } });
+      set
